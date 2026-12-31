@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 from core.downloader import DownloadOptions
 from core.models import OperatorInfo
 from core.service import EndfieldService
+from core.updater import GitHubUpdater, ReleaseInfo
 
 
 class SyncWorker(QThread):
@@ -84,3 +86,59 @@ class DownloadWorker(QThread):
     ) -> None:
         filename = task.relative_path.rsplit("/", 1)[-1]
         self.progress_updated.emit(idx, total, filename, done_bytes, total_bytes)
+
+
+class UpdateCheckWorker(QThread):
+    """Checks GitHub Releases for a newer application version in the background."""
+
+    check_finished = Signal(object)  # ReleaseInfo
+    check_failed = Signal(str)
+
+    def __init__(self, updater: GitHubUpdater, parent=None) -> None:
+        super().__init__(parent)
+        self._updater = updater
+
+    def run(self) -> None:
+        try:
+            release = self._updater.check_latest_release()
+            self.check_finished.emit(release)
+        except Exception as exc:
+            self.check_failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Downloads a new release .exe in the background."""
+
+    log_message = Signal(str)
+    progress_updated = Signal(int, int)  # done_bytes, total_bytes
+    download_finished = Signal(object)  # Path
+    download_failed = Signal(str)
+
+    def __init__(
+        self,
+        updater: GitHubUpdater,
+        release: ReleaseInfo,
+        dest_path: Path,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._updater = updater
+        self._release = release
+        self._dest_path = dest_path
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            out_path = self._updater.download_release_asset(
+                release=self._release,
+                dest_path=self._dest_path,
+                on_progress=lambda d, t: self.progress_updated.emit(d, t),
+                on_log=lambda msg: self.log_message.emit(msg),
+                cancel_check=self._cancel_event.is_set,
+            )
+            self.download_finished.emit(out_path)
+        except Exception as exc:
+            self.download_failed.emit(str(exc))

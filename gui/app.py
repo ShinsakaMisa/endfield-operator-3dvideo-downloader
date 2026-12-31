@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import sys
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFrame,
@@ -19,6 +22,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -27,13 +32,20 @@ from core.downloader import DownloadOptions, TaskResult
 from core.models import OperatorInfo
 from core.paths import get_output_dir
 from core.service import EndfieldService, SyncResult
+from core.updater import GitHubUpdater, ReleaseInfo, launch_replace_and_restart
+from core.version import APP_VERSION
 from core.video_processor import is_ffmpeg_available
 from gui.widgets import SearchableOperatorComboBox
-from gui.workers import DownloadWorker, SyncWorker
+from gui.workers import (
+    DownloadWorker,
+    SyncWorker,
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
+)
 
 
 APP_STYLESHEET = """
-QMainWindow {
+QMainWindow, QScrollArea {
     background-color: #f5f6f8;
 }
 QGroupBox {
@@ -125,16 +137,23 @@ QPlainTextEdit#LogView {
 class MainWindow(QMainWindow):
     """Primary desktop window."""
 
-    def __init__(self, service: EndfieldService | None = None) -> None:
+    def __init__(
+        self,
+        service: EndfieldService | None = None,
+        updater: GitHubUpdater | None = None,
+    ) -> None:
         super().__init__()
         self._service = service or EndfieldService()
+        self._updater = updater or GitHubUpdater()
         self._sync_worker: SyncWorker | None = None
         self._download_worker: DownloadWorker | None = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_download_worker: UpdateDownloadWorker | None = None
         self._ffmpeg_ok = is_ffmpeg_available()
 
-        self.setWindowTitle("《明日方舟：终末地》官网干员资源提取工具")
-        self.resize(860, 620)
-        self.setMinimumSize(760, 540)
+        self.setWindowTitle(f"《明日方舟：终末地》官网干员资源提取工具 v{APP_VERSION}")
+        self.resize(1040, 760)
+        self.setMinimumSize(860, 640)
         self.setStyleSheet(APP_STYLESHEET)
 
         self._build_ui()
@@ -145,8 +164,15 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(150, self.start_sync)
 
     def _build_ui(self) -> None:
-        central = QWidget(self)
-        self.setCentralWidget(central)
+        scroll_area = QScrollArea(self)
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setCentralWidget(scroll_area)
+
+        central = QWidget()
+        scroll_area.setWidget(central)
         root = QVBoxLayout(central)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(12)
@@ -166,6 +192,11 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setObjectName("SecondaryBtn")
         banner_layout.addWidget(self.refresh_btn)
 
+        self.update_btn = QPushButton("检查更新")
+        self.update_btn.setObjectName("SecondaryBtn")
+        self.update_btn.setToolTip(f"当前版本 v{APP_VERSION}，点击查询 GitHub 最新安装包并一键更新")
+        banner_layout.addWidget(self.update_btn)
+
         root.addWidget(self.banner_frame)
 
         # --- Middle Two-Column Area ---
@@ -174,7 +205,9 @@ class MainWindow(QMainWindow):
 
         # Left Card: Operator & Skin Selection
         left_group = QGroupBox("1. 干员与外观选择")
+        left_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         left_layout = QVBoxLayout(left_group)
+        left_layout.setContentsMargins(12, 16, 12, 12)
         left_layout.setSpacing(10)
 
         left_layout.addWidget(QLabel("目标干员（支持中/英文搜索过滤）："))
@@ -191,6 +224,7 @@ class MainWindow(QMainWindow):
 
         self.availability_label = QLabel("")
         self.availability_label.setWordWrap(True)
+        self.availability_label.setMinimumHeight(46)
         self.availability_label.setStyleSheet(
             "color: #334155; background-color: #f8fafc; "
             "border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px; font-size: 12px;"
@@ -200,18 +234,20 @@ class MainWindow(QMainWindow):
 
         # Right Card: Asset Type Checkboxes
         right_group = QGroupBox("2. 选择要下载的资源")
+        right_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         right_layout = QVBoxLayout(right_group)
+        right_layout.setContentsMargins(12, 16, 12, 12)
         right_layout.setSpacing(10)
 
         self.chk_illust = QCheckBox("静态立绘（高清 PNG 原图）")
         self.chk_illust.setChecked(True)
         right_layout.addWidget(self.chk_illust)
 
-        self.chk_video_3d = QCheckBox("3D 立绘视频（3840×1080 原始 MP4，含 enter / idle）")
+        self.chk_video_3d = QCheckBox("3D 立绘视频（3840×1080 MP4，含 enter/idle）")
         self.chk_video_3d.setChecked(True)
         right_layout.addWidget(self.chk_video_3d)
 
-        self.chk_transparent = QCheckBox("同时合成透明背景视频（1920×1080 VP9 .webm）")
+        self.chk_transparent = QCheckBox("同时合成透明视频（1920×1080 VP9 .webm）")
         self.chk_transparent.setChecked(False)
         self.chk_transparent.setStyleSheet("margin-left: 20px;")
         if not self._ffmpeg_ok:
@@ -282,10 +318,11 @@ class MainWindow(QMainWindow):
         self.log_view.setMinimumHeight(150)
         root.addWidget(self.log_view, stretch=1)
 
-        self.statusBar().showMessage(f"输出目录：{get_output_dir()}")
+        self.statusBar().showMessage(f"当前版本：v{APP_VERSION}  |  输出目录：{get_output_dir()}")
 
     def _connect_signals(self) -> None:
         self.refresh_btn.clicked.connect(self.start_sync)
+        self.update_btn.clicked.connect(self.start_update_check)
         self.operator_combo.operator_selected.connect(self._on_operator_changed)
         self.skin_combo.currentIndexChanged.connect(self._update_availability_hint)
         self.chk_video_3d.toggled.connect(self._on_video_3d_toggled)
@@ -499,6 +536,7 @@ class MainWindow(QMainWindow):
         self.chk_avatar.setEnabled(not running)
         self.chk_transparent.setEnabled(not running and self._ffmpeg_ok and self.chk_video_3d.isChecked())
         self.refresh_btn.setEnabled(not running)
+        self.update_btn.setEnabled(not running)
 
         if running:
             self.download_btn.setText("取消下载")
@@ -552,10 +590,149 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "打开失败", f"无法打开输出目录：{out}\n{exc}")
 
+    # ------------------------------------------------------------------
+    # Self-update workflow (GitHub Releases)
+    # ------------------------------------------------------------------
+    def start_update_check(self) -> None:
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            return
+        if self._download_worker is not None and self._download_worker.isRunning():
+            QMessageBox.information(self, "提示", "请先等待当前资源下载完成或取消后再检查更新。")
+            return
+
+        self.update_btn.setEnabled(False)
+        self.update_btn.setText("检查中...")
+        self._append_log(f"正在查询 GitHub 最新发布版本（当前 v{APP_VERSION}）...")
+
+        worker = UpdateCheckWorker(self._updater, self)
+        worker.check_finished.connect(self._on_update_check_finished)
+        worker.check_failed.connect(self._on_update_check_failed)
+        worker.finished.connect(self._on_update_check_thread_done)
+        self._update_check_worker = worker
+        worker.start()
+
+    def _on_update_check_thread_done(self) -> None:
+        if self._update_download_worker is None or not self._update_download_worker.isRunning():
+            self.update_btn.setEnabled(True)
+            self.update_btn.setText("检查更新")
+
+    def _on_update_check_failed(self, err: str) -> None:
+        self._append_log(f"[错误] 检查更新失败：{err}")
+        QMessageBox.warning(self, "检查更新失败", f"无法获取最新版本信息：\n{err}")
+
+    def _on_update_check_finished(self, release: ReleaseInfo) -> None:
+        if not release.is_newer_than_current:
+            self._append_log(f"当前已是最新版本（本地 v{APP_VERSION}，GitHub 最新 {release.tag_name}）。")
+            QMessageBox.information(
+                self,
+                "检查更新",
+                f"当前已是最新版本（v{APP_VERSION}）。\nGitHub 最新版本：{release.tag_name}",
+            )
+            return
+
+        size_str = f"{release.asset_size / 1024 / 1024:.2f} MB" if release.asset_size > 0 else "未知大小"
+        notes_preview = (release.body or "无更新说明").strip()
+        if len(notes_preview) > 400:
+            notes_preview = notes_preview[:400] + "\n..."
+
+        self._append_log(f"发现新版本：{release.tag_name}（{size_str}）")
+
+        if not release.download_url:
+            QMessageBox.information(
+                self,
+                "发现新版本",
+                f"发现新版本 {release.tag_name}，但该 Release 未附带 .exe 安装包。\n"
+                f"请前往发布页查看：\n{release.html_url}",
+            )
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "发现新版本",
+            f"发现新版本：{release.tag_name}（当前 v{APP_VERSION}）\n"
+            f"安装包大小：{size_str}\n\n"
+            f"更新说明：\n{notes_preview}\n\n"
+            "是否立即下载并自动重启更新到新版本？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self,
+                "源码运行模式提示",
+                "当前正以源码模式（python main.py）运行，不支持覆盖替换可执行文件。\n"
+                "打包为 .exe 运行后，点击更新即可自动下载覆盖并重启。\n\n"
+                f"发布页：{release.html_url}",
+            )
+            return
+
+        self._start_update_download(release)
+
+    def _start_update_download(self, release: ReleaseInfo) -> None:
+        current_exe = Path(sys.executable).resolve()
+        staged_exe = current_exe.with_name(f"{current_exe.name}.new")
+
+        self._set_downloading_state(True)
+        self.download_btn.setEnabled(False)
+        self.update_btn.setEnabled(False)
+        self.update_btn.setText("更新中...")
+        self.progress_bar.setValue(0)
+        self.progress_text.setText(f"正在下载更新 {release.tag_name} ...")
+
+        worker = UpdateDownloadWorker(self._updater, release, staged_exe, self)
+        worker.log_message.connect(self._append_log)
+        worker.progress_updated.connect(self._on_update_download_progress)
+        worker.download_finished.connect(
+            lambda new_path: self._on_update_download_finished(current_exe, new_path)
+        )
+        worker.download_failed.connect(self._on_update_download_failed)
+        self._update_download_worker = worker
+        worker.start()
+
+    def _on_update_download_progress(self, done_bytes: int, total_bytes: int) -> None:
+        if total_bytes > 0:
+            pct = int(done_bytes * 100 / total_bytes)
+            self.progress_bar.setValue(min(100, max(0, pct)))
+            self.progress_text.setText(
+                f"正在下载更新：{done_bytes / 1024 / 1024:.1f} / {total_bytes / 1024 / 1024:.1f} MB ({pct}%)"
+            )
+
+    def _on_update_download_finished(self, current_exe: Path, new_exe: Path) -> None:
+        self.progress_bar.setValue(100)
+        self.progress_text.setText("下载完成，正在替换并重启...")
+        self._append_log("更新包校验通过，即将关闭当前窗口并自动启动新版本...")
+        try:
+            launch_replace_and_restart(current_exe=current_exe, new_exe=new_exe, pid=os.getpid())
+        except Exception as exc:
+            self._set_downloading_state(False)
+            self.update_btn.setText("检查更新")
+            self._append_log(f"[错误] 启动自动更新脚本失败：{exc}")
+            QMessageBox.critical(self, "更新失败", f"无法启动自动替换脚本：\n{exc}")
+            return
+
+        QApplication.quit()
+
+    def _on_update_download_failed(self, err: str) -> None:
+        self._set_downloading_state(False)
+        self.update_btn.setText("检查更新")
+        self.progress_text.setText("更新失败")
+        self._append_log(f"[错误] 更新下载失败：{err}")
+        QMessageBox.critical(self, "更新失败", f"下载新版本失败：\n{err}")
+
     def closeEvent(self, event) -> None:
         if self._download_worker is not None and self._download_worker.isRunning():
             self._download_worker.request_cancel()
             self._download_worker.wait(3000)
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            self._update_download_worker.request_cancel()
+            self._update_download_worker.wait(3000)
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            self._update_check_worker.wait(3000)
         if self._sync_worker is not None and self._sync_worker.isRunning():
             self._sync_worker.wait(3000)
         super().closeEvent(event)

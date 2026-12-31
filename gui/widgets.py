@@ -20,7 +20,9 @@ class SearchableOperatorComboBox(QComboBox):
 
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.setMinimumWidth(280)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(22)
+        self.setMinimumWidth(260)
 
         line_edit = self.lineEdit()
         if line_edit is not None:

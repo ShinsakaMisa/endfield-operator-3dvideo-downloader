@@ -56,12 +56,14 @@ endfield-operator-3dvideo-downloader/
 ├── assets/
 │   └── app_icon.ico            # 软件图标（桌面端窗口与 .exe 文件图标）
 ├── core/
+│   ├── version.py              # 版本号与 GitHub 仓库元数据
 │   ├── paths.py                # 统一路径解析（兼容源码与 PyInstaller sys.frozen）
 │   ├── models.py               # 数据结构定义（OperatorInfo / SkinInfo / AssetType / UpdateDiff）
 │   ├── scraper.py              # 官网 HTML + JS Chunk 动态解析器
 │   ├── manifest.py             # 本地 manifest.json 缓存读写与新增干员/时装 diff
 │   ├── downloader.py           # 任务规划、流式下载、Range 断点续传、去重跳过与重试
 │   ├── video_processor.py      # FFmpeg 3840x1080 左右分屏合成透明视频模块
+│   ├── updater.py              # GitHub Releases 自更新检测、下载与自动覆盖重启模块
 │   └── service.py              # 统一业务门面（GUI 与 CLI 均只调用此层）
 ├── gui/
 │   ├── workers.py              # QThread 后台线程（同步与下载）
