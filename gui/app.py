@@ -113,6 +113,17 @@ QPushButton#SecondaryBtn {
 QPushButton#SecondaryBtn:hover {
     background-color: #f1f5f9;
 }
+QPushButton#UpdateAvailableBtn {
+    background-color: #f59e0b;
+    color: #ffffff;
+    font-weight: 600;
+    border: none;
+    border-radius: 6px;
+    padding: 7px 14px;
+}
+QPushButton#UpdateAvailableBtn:hover {
+    background-color: #d97706;
+}
 QProgressBar {
     border: 1px solid #cbd5e1;
     border-radius: 6px;
@@ -149,6 +160,8 @@ class MainWindow(QMainWindow):
         self._download_worker: DownloadWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
         self._update_download_worker: UpdateDownloadWorker | None = None
+        self._update_check_silent: bool = False
+        self._available_release: ReleaseInfo | None = None
         self._ffmpeg_ok = is_ffmpeg_available()
 
         self.setWindowTitle(f"《明日方舟：终末地》官网干员资源提取工具 v{APP_VERSION}")
@@ -160,8 +173,9 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._load_initial_cache()
 
-        # Kick off non-blocking background website sync right after window renders
+        # Kick off non-blocking background website sync and silent app update check
         QTimer.singleShot(150, self.start_sync)
+        QTimer.singleShot(400, lambda: self.start_update_check(silent=True))
 
     def _build_ui(self) -> None:
         scroll_area = QScrollArea(self)
@@ -322,7 +336,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.refresh_btn.clicked.connect(self.start_sync)
-        self.update_btn.clicked.connect(self.start_update_check)
+        self.update_btn.clicked.connect(lambda: self.start_update_check(silent=False))
         self.operator_combo.operator_selected.connect(self._on_operator_changed)
         self.skin_combo.currentIndexChanged.connect(self._update_availability_hint)
         self.chk_video_3d.toggled.connect(self._on_video_3d_toggled)
@@ -593,18 +607,31 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Self-update workflow (GitHub Releases)
     # ------------------------------------------------------------------
-    def start_update_check(self) -> None:
+    def _set_update_btn_style(self, available_tag: str | None = None) -> None:
+        if available_tag:
+            self.update_btn.setText(f"发现新版本 {available_tag}")
+            self.update_btn.setObjectName("UpdateAvailableBtn")
+        else:
+            self.update_btn.setText("检查更新")
+            self.update_btn.setObjectName("SecondaryBtn")
+        self.update_btn.style().unpolish(self.update_btn)
+        self.update_btn.style().polish(self.update_btn)
+
+    def start_update_check(self, silent: bool = False) -> None:
         if self._update_check_worker is not None and self._update_check_worker.isRunning():
             return
         if self._update_download_worker is not None and self._update_download_worker.isRunning():
             return
         if self._download_worker is not None and self._download_worker.isRunning():
-            QMessageBox.information(self, "提示", "请先等待当前资源下载完成或取消后再检查更新。")
+            if not silent:
+                QMessageBox.information(self, "提示", "请先等待当前资源下载完成或取消后再检查更新。")
             return
 
-        self.update_btn.setEnabled(False)
-        self.update_btn.setText("检查中...")
-        self._append_log(f"正在查询 GitHub 最新发布版本（当前 v{APP_VERSION}）...")
+        self._update_check_silent = silent
+        if not silent:
+            self.update_btn.setEnabled(False)
+            self.update_btn.setText("检查中...")
+            self._append_log(f"正在查询 GitHub 最新发布版本（当前 v{APP_VERSION}）...")
 
         worker = UpdateCheckWorker(self._updater, self)
         worker.check_finished.connect(self._on_update_check_finished)
@@ -616,36 +643,47 @@ class MainWindow(QMainWindow):
     def _on_update_check_thread_done(self) -> None:
         if self._update_download_worker is None or not self._update_download_worker.isRunning():
             self.update_btn.setEnabled(True)
-            self.update_btn.setText("检查更新")
+            if self._available_release and self._available_release.is_newer_than_current:
+                self._set_update_btn_style(self._available_release.tag_name)
+            else:
+                self._set_update_btn_style(None)
 
     def _on_update_check_failed(self, err: str) -> None:
-        self._append_log(f"[错误] 检查更新失败：{err}")
-        QMessageBox.warning(self, "检查更新失败", f"无法获取最新版本信息：\n{err}")
+        self._append_log(f"[提示] 检查软件更新失败：{err}")
+        if not self._update_check_silent:
+            QMessageBox.warning(self, "检查更新失败", f"无法获取最新版本信息：\n{err}")
 
     def _on_update_check_finished(self, release: ReleaseInfo) -> None:
         if not release.is_newer_than_current:
-            self._append_log(f"当前已是最新版本（本地 v{APP_VERSION}，GitHub 最新 {release.tag_name}）。")
-            QMessageBox.information(
-                self,
-                "检查更新",
-                f"当前已是最新版本（v{APP_VERSION}）。\nGitHub 最新版本：{release.tag_name}",
-            )
+            self._available_release = None
+            self._set_update_btn_style(None)
+            self._append_log(f"软件版本检查完成：当前 v{APP_VERSION} 已是最新（GitHub 最新 {release.tag_name}）。")
+            if not self._update_check_silent:
+                QMessageBox.information(
+                    self,
+                    "检查更新",
+                    f"当前已是最新版本（v{APP_VERSION}）。\nGitHub 最新版本：{release.tag_name}",
+                )
             return
+
+        self._available_release = release
+        self._set_update_btn_style(release.tag_name)
 
         size_str = f"{release.asset_size / 1024 / 1024:.2f} MB" if release.asset_size > 0 else "未知大小"
         notes_preview = (release.body or "无更新说明").strip()
         if len(notes_preview) > 400:
             notes_preview = notes_preview[:400] + "\n..."
 
-        self._append_log(f"发现新版本：{release.tag_name}（{size_str}）")
+        self._append_log(f"发现软件新版本：{release.tag_name}（{size_str}）")
 
         if not release.download_url:
-            QMessageBox.information(
-                self,
-                "发现新版本",
-                f"发现新版本 {release.tag_name}，但该 Release 未附带 .exe 安装包。\n"
-                f"请前往发布页查看：\n{release.html_url}",
-            )
+            if not self._update_check_silent:
+                QMessageBox.information(
+                    self,
+                    "发现新版本",
+                    f"发现新版本 {release.tag_name}，但该 Release 未附带 .exe 安装包。\n"
+                    f"请前往发布页查看：\n{release.html_url}",
+                )
             return
 
         reply = QMessageBox.question(
