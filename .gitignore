@@ -1,0 +1,25 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller build artifacts (published via GitHub Releases, not in Code)
+build/
+dist/
+
+# Runtime generated data
+output/
+cache/
+*.part
+
+# Local temporary assets
+v2-*.gif
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
