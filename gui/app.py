@@ -7,12 +7,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QFrame,
     QGroupBox,
     QHBoxLayout,
@@ -24,18 +23,23 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from core.downloader import DownloadOptions, TaskResult
-from core.models import OperatorInfo
-from core.paths import get_output_dir
+from core.downloader import (
+    DownloadOptions,
+    SelectionItem,
+    TaskResult,
+    summarize_video_availability,
+)
+from core.paths import get_contour_bg_path, get_output_dir
 from core.service import EndfieldService, SyncResult
 from core.updater import GitHubUpdater, ReleaseInfo, launch_replace_and_restart
 from core.version import APP_VERSION
 from core.video_processor import is_ffmpeg_available
-from gui.widgets import SearchableOperatorComboBox
+from gui.widgets import OperatorPoolWidget
 from gui.workers import (
     DownloadWorker,
     SyncWorker,
@@ -75,6 +79,87 @@ QFrame#UpdateBanner[state="updated"] {
 QFrame#UpdateBanner[state="error"] {
     border: 1px solid #ef4444;
     background-color: #fef2f2;
+}
+QFrame#SubPanel {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: 8px;
+}
+QPushButton#FilterBtn {
+    background-color: #f8fafc;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+QPushButton#FilterBtn:hover {
+    background-color: #e2e8f0;
+}
+QPushButton#FilterBtn:checked {
+    background-color: #2563eb;
+    color: #ffffff;
+    border: 1px solid #1d4ed8;
+    font-weight: 600;
+}
+QPushButton#SmallBtn {
+    background-color: #ffffff;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 12px;
+}
+QPushButton#SmallBtn:hover {
+    background-color: #f1f5f9;
+}
+QScrollArea#PoolScroll {
+    background-color: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+}
+QPushButton#OperatorTile {
+    background-color: #ffffff;
+    color: #1f2937;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 6px 8px;
+    text-align: left;
+    font-size: 12px;
+}
+QPushButton#OperatorTile:hover {
+    border: 1px solid #60a5fa;
+    background-color: #eff6ff;
+}
+QPushButton#OperatorTile:checked {
+    background-color: #dbeafe;
+    border: 2px solid #2563eb;
+    color: #1e3a8a;
+    font-weight: 600;
+}
+QToolButton#BgThumbBtn {
+    background-color: #ffffff;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 8px 8px 6px 8px;
+    font-size: 12px;
+}
+QToolButton#BgThumbBtn:hover {
+    border: 1px solid #60a5fa;
+    background-color: #eff6ff;
+}
+QToolButton#BgThumbBtn:checked {
+    background-color: #dbeafe;
+    border: 2px solid #2563eb;
+    color: #1e3a8a;
+    font-weight: 600;
+}
+QToolButton#BgThumbBtn:disabled {
+    background-color: #f1f5f9;
+    color: #94a3b8;
+    border: 1px solid #e2e8f0;
 }
 QPushButton#PrimaryBtn {
     background-color: #2563eb;
@@ -162,11 +247,12 @@ class MainWindow(QMainWindow):
         self._update_download_worker: UpdateDownloadWorker | None = None
         self._update_check_silent: bool = False
         self._available_release: ReleaseInfo | None = None
+        self._current_download_has_synthesis: bool = False
         self._ffmpeg_ok = is_ffmpeg_available()
 
         self.setWindowTitle(f"《明日方舟：终末地》官网干员资源提取工具 v{APP_VERSION}")
-        self.resize(1040, 760)
-        self.setMinimumSize(860, 640)
+        self.resize(1140, 820)
+        self.setMinimumSize(940, 680)
         self.setStyleSheet(APP_STYLESHEET)
 
         self._build_ui()
@@ -217,59 +303,82 @@ class MainWindow(QMainWindow):
         mid_row = QHBoxLayout()
         mid_row.setSpacing(12)
 
-        # Left Card: Operator & Skin Selection
-        left_group = QGroupBox("1. 干员与外观选择")
-        left_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        # Left Card: Multi-dimensional Filter + Multi-select Operator Pool
+        left_group = QGroupBox("1. 干员多维筛选与角色池（多选，点击含时装干员可勾选外观）")
+        left_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         left_layout = QVBoxLayout(left_group)
         left_layout.setContentsMargins(12, 16, 12, 12)
-        left_layout.setSpacing(10)
+        self.operator_pool = OperatorPoolWidget()
+        left_layout.addWidget(self.operator_pool)
 
-        left_layout.addWidget(QLabel("目标干员（支持中/英文搜索过滤）："))
-        self.operator_combo = SearchableOperatorComboBox()
-        left_layout.addWidget(self.operator_combo)
+        # Right Column: Section 2 (Assets) + Section 3 (Background) stacked vertically
+        right_col = QVBoxLayout()
+        right_col.setSpacing(10)
 
-        self.operator_meta_label = QLabel("尚未加载干员信息")
-        self.operator_meta_label.setStyleSheet("color: #475569; font-size: 12px;")
-        left_layout.addWidget(self.operator_meta_label)
-
-        left_layout.addWidget(QLabel("外观 / 时装："))
-        self.skin_combo = QComboBox()
-        left_layout.addWidget(self.skin_combo)
-
-        self.availability_label = QLabel("")
-        self.availability_label.setWordWrap(True)
-        self.availability_label.setMinimumHeight(46)
-        self.availability_label.setStyleSheet(
-            "color: #334155; background-color: #f8fafc; "
-            "border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px; font-size: 12px;"
-        )
-        left_layout.addWidget(self.availability_label)
-        left_layout.addStretch(1)
-
-        # Right Card: Asset Type Checkboxes
+        # Right Card 1: Asset Type Checkboxes
         right_group = QGroupBox("2. 选择要下载的资源")
-        right_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        right_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        right_group.setMinimumWidth(340)
         right_layout = QVBoxLayout(right_group)
         right_layout.setContentsMargins(12, 16, 12, 12)
-        right_layout.setSpacing(10)
+        right_layout.setSpacing(9)
 
         self.chk_illust = QCheckBox("静态立绘（高清 PNG 原图）")
         self.chk_illust.setChecked(True)
         right_layout.addWidget(self.chk_illust)
 
-        self.chk_video_3d = QCheckBox("3D 立绘视频（3840×1080 MP4，含 enter/idle）")
+        # 3D Video: single top-level item with enter/idle sub-items directly below (no outer box)
+        self.chk_video_3d = QCheckBox("3D 立绘视频")
         self.chk_video_3d.setChecked(True)
         right_layout.addWidget(self.chk_video_3d)
 
-        self.chk_transparent = QCheckBox("同时合成透明视频（1920×1080 VP9 .webm）")
-        self.chk_transparent.setChecked(False)
-        self.chk_transparent.setStyleSheet("margin-left: 20px;")
+        seg_row = QHBoxLayout()
+        seg_row.setContentsMargins(22, 0, 0, 0)
+        seg_row.setSpacing(16)
+        self.chk_video_enter = QCheckBox("下载 enter")
+        self.chk_video_enter.setChecked(True)
+        self.chk_video_idle = QCheckBox("下载 idle")
+        self.chk_video_idle.setChecked(True)
+        seg_row.addWidget(self.chk_video_enter)
+        seg_row.addWidget(self.chk_video_idle)
+        seg_row.addStretch(1)
+        right_layout.addLayout(seg_row)
+
+        self.video_hint_label = QLabel("若所选外观不含某段 3D 视频将自动置灰。")
+        self.video_hint_label.setWordWrap(True)
+        self.video_hint_label.setStyleSheet("color: #64748b; font-size: 11px; margin-left: 22px;")
+        right_layout.addWidget(self.video_hint_label)
+
+        # Sub-panel for 3D video output formats (visible only when enter or idle is checked)
+        self.video_format_panel = QFrame()
+        self.video_format_panel.setObjectName("SubPanel")
+        fmt_layout = QVBoxLayout(self.video_format_panel)
+        fmt_layout.setContentsMargins(10, 8, 10, 10)
+        fmt_layout.setSpacing(8)
+
+        fmt_title = QLabel("3D 视频输出格式（可多选）：")
+        fmt_title.setStyleSheet("font-weight: 600; color: #1e293b;")
+        fmt_layout.addWidget(fmt_title)
+
+        self.chk_video_transparent_only = QCheckBox("下载已合成的视频（见下方背景选择）")
         if not self._ffmpeg_ok:
-            self.chk_transparent.setEnabled(False)
-            self.chk_transparent.setToolTip("未检测到内置或系统 FFmpeg，暂不可用。")
+            self.chk_video_transparent_only.setChecked(False)
+            self.chk_video_transparent_only.setEnabled(False)
+            self.chk_video_transparent_only.setToolTip("未检测到内置或系统 FFmpeg，暂不可用。")
         else:
-            self.chk_transparent.setToolTip("使用内置 FFmpeg 将左右分屏合成为带 Alpha 通道的透明 WebM，编码需数秒至数十秒。")
-        right_layout.addWidget(self.chk_transparent)
+            self.chk_video_transparent_only.setChecked(True)
+            self.chk_video_transparent_only.setToolTip(
+                "在本地使用内置 FFmpeg 按下方「3. 选择背景」合成视频；\n"
+                "若未同时勾选下一项，合成完成后会自动删除原分屏 MP4。"
+            )
+        fmt_layout.addWidget(self.chk_video_transparent_only)
+
+        self.chk_video_alpha_split = QCheckBox("下载带Alpha通道的左右两端视频")
+        self.chk_video_alpha_split.setChecked(not self._ffmpeg_ok)
+        self.chk_video_alpha_split.setToolTip("保留官网原始 3840×1080（左 RGB + 右 Alpha 遮罩）MP4 文件。")
+        fmt_layout.addWidget(self.chk_video_alpha_split)
+
+        right_layout.addWidget(self.video_format_panel)
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -284,11 +393,47 @@ class MainWindow(QMainWindow):
         self.chk_avatar.setChecked(False)
         right_layout.addWidget(self.chk_avatar)
 
-        right_layout.addStretch(1)
+        right_col.addWidget(right_group)
 
-        mid_row.addWidget(left_group, stretch=11)
-        mid_row.addWidget(right_group, stretch=10)
-        root.addLayout(mid_row)
+        # Right Card 2: Section 3 — Background Selection (Thumbnail Toggle Buttons)
+        self.bg_group = QGroupBox("3. 选择背景（合成视频背景，可多选）")
+        self.bg_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self.bg_group.setMinimumWidth(340)
+        bg_layout = QVBoxLayout(self.bg_group)
+        bg_layout.setContentsMargins(12, 16, 12, 12)
+        bg_layout.setSpacing(8)
+
+        bg_row = QHBoxLayout()
+        bg_row.setSpacing(10)
+
+        self.btn_bg_transparent = self._make_bg_thumb_button(
+            text="透明背景\n(VP9 .webm)",
+            icon=self._build_checkerboard_icon(124, 70),
+            checked=True,
+            tooltip="合成带 Alpha 透明通道的 1920×1080 VP9 .webm 视频",
+        )
+        bg_row.addWidget(self.btn_bg_transparent)
+
+        contour_path = get_contour_bg_path()
+        self.btn_bg_contour = self._make_bg_thumb_button(
+            text="等高线\n(H.264 .mp4)",
+            icon=self._build_contour_thumb_icon(contour_path, 124, 70),
+            checked=False,
+            tooltip="将 3D 角色合成在终末地灰白等高线背景上，输出 1920×1080 H.264 .mp4",
+        )
+        if contour_path is None:
+            self.btn_bg_contour.setEnabled(False)
+            self.btn_bg_contour.setToolTip("未找到等高线背景图文件。")
+        bg_row.addWidget(self.btn_bg_contour)
+
+        bg_layout.addLayout(bg_row)
+        bg_layout.addStretch(1)
+
+        right_col.addWidget(self.bg_group)
+
+        mid_row.addWidget(left_group, stretch=14)
+        mid_row.addLayout(right_col, stretch=9)
+        root.addLayout(mid_row, stretch=3)
 
         # --- Action & Progress Row ---
         action_row = QHBoxLayout()
@@ -329,7 +474,7 @@ class MainWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         mono = QFont("Consolas", 9)
         self.log_view.setFont(mono)
-        self.log_view.setMinimumHeight(150)
+        self.log_view.setMinimumHeight(140)
         root.addWidget(self.log_view, stretch=1)
 
         self.statusBar().showMessage(f"当前版本：v{APP_VERSION}  |  输出目录：{get_output_dir()}")
@@ -337,17 +482,71 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.refresh_btn.clicked.connect(self.start_sync)
         self.update_btn.clicked.connect(lambda: self.start_update_check(silent=False))
-        self.operator_combo.operator_selected.connect(self._on_operator_changed)
-        self.skin_combo.currentIndexChanged.connect(self._update_availability_hint)
+        self.operator_pool.selection_changed.connect(self._on_pool_selection_changed)
         self.chk_video_3d.toggled.connect(self._on_video_3d_toggled)
+        self.chk_video_enter.toggled.connect(self._sync_video_format_enabled)
+        self.chk_video_idle.toggled.connect(self._sync_video_format_enabled)
+        self.chk_video_transparent_only.toggled.connect(self._sync_video_format_enabled)
         self.download_btn.clicked.connect(self._on_download_button_clicked)
         self.open_output_btn.clicked.connect(self._open_output_folder)
         self.clear_log_btn.clicked.connect(self.log_view.clear)
 
+    @staticmethod
+    def _make_bg_thumb_button(
+        text: str,
+        icon: QIcon,
+        checked: bool,
+        tooltip: str,
+    ) -> QToolButton:
+        btn = QToolButton()
+        btn.setObjectName("BgThumbBtn")
+        btn.setCheckable(True)
+        btn.setChecked(checked)
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        btn.setIcon(icon)
+        btn.setIconSize(QSize(124, 70))
+        btn.setText(text)
+        btn.setToolTip(tooltip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        return btn
+
+    @staticmethod
+    def _build_checkerboard_icon(w: int, h: int) -> QIcon:
+        pm = QPixmap(w, h)
+        painter = QPainter(pm)
+        cell = 10
+        light = QColor("#ffffff")
+        dark = QColor("#d4d8e0")
+        for y in range(0, h, cell):
+            for x in range(0, w, cell):
+                color = light if ((x // cell) + (y // cell)) % 2 == 0 else dark
+                painter.fillRect(x, y, cell, cell, color)
+        painter.setPen(QColor("#cbd5e1"))
+        painter.drawRect(0, 0, w - 1, h - 1)
+        painter.end()
+        return QIcon(pm)
+
+    @staticmethod
+    def _build_contour_thumb_icon(path: Path | None, w: int, h: int) -> QIcon:
+        if path is not None and path.is_file():
+            pm = QPixmap(str(path))
+            if not pm.isNull():
+                scaled = pm.scaled(
+                    w,
+                    h,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                return QIcon(scaled)
+        pm = QPixmap(w, h)
+        pm.fill(QColor("#e5e7eb"))
+        return QIcon(pm)
+
     def _load_initial_cache(self) -> None:
         cached = self._service.load_cached_operators()
         if cached:
-            self.operator_combo.set_operators(cached)
+            self.operator_pool.set_operators(cached)
             self._append_log(f"已从本地缓存加载 {len(cached)} 名干员，正在后台核对官网更新...")
         else:
             self._append_log("未检测到本地缓存，正在首次拉取官网干员数据...")
@@ -385,9 +584,7 @@ class MainWindow(QMainWindow):
         self._set_banner(msg, "normal")
 
     def _on_sync_finished(self, result: SyncResult) -> None:
-        current_op = self.operator_combo.current_operator()
-        keep_key = current_op.key if current_op else None
-        self.operator_combo.set_operators(result.operators, keep_key=keep_key)
+        self.operator_pool.set_operators(result.operators)
 
         diff = result.diff
         summary = diff.summary_text()
@@ -401,7 +598,7 @@ class MainWindow(QMainWindow):
             self._append_log(f"同步完成：共 {len(result.operators)} 名干员、{total_skins} 套时装。")
 
     def _on_sync_failed(self, err: str) -> None:
-        has_cache = self.operator_combo.count() > 0
+        has_cache = bool(self.operator_pool._operators)
         hint = "（已保留本地缓存供离线/重试使用）" if has_cache else "（请检查网络后点击右侧刷新重试）"
         self._set_banner(f"官网同步失败：{err} {hint}", "error")
         self._append_log(f"[错误] 官网同步失败：{err}")
@@ -410,91 +607,61 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setEnabled(True)
 
     # ------------------------------------------------------------------
-    # Operator / Skin UI linkage
+    # Selection <-> 3D video availability linkage
     # ------------------------------------------------------------------
-    def _on_operator_changed(self, op: OperatorInfo | None) -> None:
-        self.skin_combo.blockSignals(True)
-        self.skin_combo.clear()
+    def _on_video_3d_toggled(self, _checked: bool) -> None:
+        self._on_pool_selection_changed(self.operator_pool.get_selections())
 
-        if op is None:
-            self.operator_meta_label.setText("未选中有效干员")
-            self.skin_combo.setEnabled(False)
-            self.availability_label.setText("")
-            self.skin_combo.blockSignals(False)
+    def _on_pool_selection_changed(self, selections: list[SelectionItem]) -> None:
+        video_master_on = self.chk_video_3d.isChecked()
+        if not selections:
+            self.chk_video_enter.setEnabled(video_master_on)
+            self.chk_video_enter.setToolTip("")
+            self.chk_video_idle.setEnabled(video_master_on)
+            self.chk_video_idle.setToolTip("")
+            self.video_hint_label.setText("若所选外观不含某段 3D 视频将自动置灰。")
+            self._sync_video_format_enabled()
             return
 
-        meta_parts = [f"ID: {op.key}"]
-        if op.rarity:
-            meta_parts.append(f"{op.rarity}★")
-        if op.prof:
-            meta_parts.append(op.prof)
-        if op.elem:
-            meta_parts.append(op.elem)
-        self.operator_meta_label.setText(" · ".join(meta_parts))
+        has_enter, has_idle = summarize_video_availability(selections)
+        self.chk_video_enter.setEnabled(video_master_on and has_enter)
+        self.chk_video_enter.setToolTip("" if has_enter else "当前所选干员/外观不含 enter 入场视频")
+        self.chk_video_idle.setEnabled(video_master_on and has_idle)
+        self.chk_video_idle.setToolTip("" if has_idle else "当前所选干员/外观不含 idle 待机视频")
 
-        self.skin_combo.addItem("默认外观", userData="default")
-        if op.skins:
-            for sk in op.skins:
-                self.skin_combo.addItem(f"时装：{sk.name}", userData=sk.key)
-            self.skin_combo.addItem(f"全部外观（默认 + {len(op.skins)} 套时装）", userData="all")
-            self.skin_combo.setEnabled(True)
+        if has_enter and has_idle:
+            self.video_hint_label.setText("当前所选资源包含 enter 与 idle 两段 3D 视频。")
+        elif has_idle and not has_enter:
+            self.video_hint_label.setText("当前所选外观不含 enter 视频，已自动置灰「下载 enter」。")
+        elif has_enter and not has_idle:
+            self.video_hint_label.setText("当前所选外观不含 idle 视频，已自动置灰「下载 idle」。")
         else:
-            self.skin_combo.setEnabled(False)
+            self.video_hint_label.setText("当前所选外观暂不含 3D 视频资源。")
 
-        self.skin_combo.setCurrentIndex(0)
-        self.skin_combo.blockSignals(False)
-        self._update_availability_hint()
+        self._sync_video_format_enabled()
 
-    def _update_availability_hint(self) -> None:
-        op = self.operator_combo.current_operator()
-        if op is None:
-            self.availability_label.setText("")
-            return
+    def _sync_video_format_enabled(self) -> None:
+        any_segment_active = self.chk_video_3d.isChecked() and (
+            (self.chk_video_enter.isEnabled() and self.chk_video_enter.isChecked())
+            or (self.chk_video_idle.isEnabled() and self.chk_video_idle.isChecked())
+        )
+        self.video_format_panel.setVisible(any_segment_active)
+        self.chk_video_transparent_only.setEnabled(any_segment_active and self._ffmpeg_ok)
+        self.chk_video_alpha_split.setEnabled(any_segment_active)
 
-        mode = self.skin_combo.currentData()
-        if mode == "default":
-            items = []
-            if op.illust_url:
-                items.append("静态立绘")
-            vids = [v for v, u in (("enter", op.video_enter_url), ("idle", op.video_idle_url)) if u]
-            if vids:
-                items.append(f"3D视频 ({'/'.join(vids)})")
-            if op.portrait_url:
-                items.append("半身像")
-            if op.avatar_url:
-                items.append("头像")
-            self.availability_label.setText("当前外观可用资源：" + ("、".join(items) or "无"))
-        elif mode == "all":
-            self.availability_label.setText(
-                f"将下载「默认外观」及全部 {len(op.skins)} 套时装的对应资源（缺失项会自动跳过）。"
-            )
-        else:
-            sk = next((s for s in op.skins if s.key == mode), None)
-            if sk is None:
-                self.availability_label.setText("")
-                return
-            items = []
-            if sk.illust_url:
-                items.append("静态立绘")
-            vids = [v for v, u in (("enter", sk.video_enter_url), ("idle", sk.video_idle_url)) if u]
-            if vids:
-                items.append(f"3D视频 (仅 {'/'.join(vids)})" if len(vids) == 1 else f"3D视频 ({'/'.join(vids)})")
-            self.availability_label.setText("当前时装可用资源：" + ("、".join(items) or "无"))
-
-    def _on_video_3d_toggled(self, checked: bool) -> None:
-        if not self._ffmpeg_ok:
-            self.chk_transparent.setEnabled(False)
-            self.chk_transparent.setChecked(False)
-            return
-        self.chk_transparent.setEnabled(checked)
-        if not checked:
-            self.chk_transparent.setChecked(False)
+        synth_active = (
+            any_segment_active
+            and self.chk_video_transparent_only.isEnabled()
+            and self.chk_video_transparent_only.isChecked()
+        )
+        self.bg_group.setEnabled(synth_active)
+        if synth_active:
+            self.btn_bg_contour.setEnabled(get_contour_bg_path() is not None)
 
     # ------------------------------------------------------------------
     # Download workflow
     # ------------------------------------------------------------------
     def _on_download_button_clicked(self) -> None:
-        # If currently downloading, treat click as cancel
         if self._download_worker is not None and self._download_worker.isRunning():
             self._download_worker.request_cancel()
             self.download_btn.setEnabled(False)
@@ -502,33 +669,80 @@ class MainWindow(QMainWindow):
             self._append_log("正在请求取消当前下载任务...")
             return
 
-        op = self.operator_combo.current_operator()
-        if op is None:
-            QMessageBox.warning(self, "提示", "请先等待干员列表加载完成并选择一名干员。")
+        selections = self.operator_pool.get_selections()
+        if not selections:
+            QMessageBox.warning(self, "提示", "请先在左侧角色池中勾选至少一名干员。")
+            return
+
+        want_enter = self.chk_video_3d.isChecked() and self.chk_video_enter.isEnabled() and self.chk_video_enter.isChecked()
+        want_idle = self.chk_video_3d.isChecked() and self.chk_video_idle.isEnabled() and self.chk_video_idle.isChecked()
+        keep_alpha = self.chk_video_alpha_split.isEnabled() and self.chk_video_alpha_split.isChecked()
+        synth_video = self.chk_video_transparent_only.isEnabled() and self.chk_video_transparent_only.isChecked()
+        bg_trans = self.btn_bg_transparent.isChecked()
+        bg_contour = self.btn_bg_contour.isEnabled() and self.btn_bg_contour.isChecked()
+
+        if (want_enter or want_idle) and not (keep_alpha or synth_video):
+            QMessageBox.warning(
+                self,
+                "提示",
+                "您勾选了 3D 视频动画段，请至少勾选一种 3D 视频输出格式\n"
+                "（「下载已合成的视频」或「下载带Alpha通道的左右两端视频」）。",
+            )
+            return
+
+        if (want_enter or want_idle) and synth_video and not (bg_trans or bg_contour):
+            QMessageBox.warning(
+                self,
+                "提示",
+                "您勾选了「下载已合成的视频」，请至少在下方「3. 选择背景」中点选一种背景（透明背景或等高线）。",
+            )
             return
 
         options = DownloadOptions(
             include_illust=self.chk_illust.isChecked(),
-            include_video_3d=self.chk_video_3d.isChecked(),
+            include_video_enter=want_enter,
+            include_video_idle=want_idle,
+            keep_alpha_split_video=keep_alpha,
+            synthesize_transparent_video=synth_video,
+            bg_transparent=bg_trans,
+            bg_contour=bg_contour,
             include_portrait=self.chk_portrait.isChecked(),
             include_avatar=self.chk_avatar.isChecked(),
-            synthesize_transparent_video=self.chk_transparent.isChecked() and self.chk_video_3d.isChecked(),
         )
-        if not (options.include_illust or options.include_video_3d or options.include_portrait or options.include_avatar):
+        if not (
+            options.include_illust
+            or options.needs_any_video
+            or options.include_portrait
+            or options.include_avatar
+        ):
             QMessageBox.warning(self, "提示", "请至少勾选一项要下载的资源。")
             return
 
-        appearance_mode = self.skin_combo.currentData() or "default"
+        self._current_download_has_synthesis = options.needs_synthesized_video and options.needs_any_video
         self._set_downloading_state(True)
         self.progress_bar.setValue(0)
         self.progress_text.setText("准备下载...")
-        self._append_log(
-            f"开始下载：{op.display_label} | 外观={self.skin_combo.currentText()}"
-            + (" | 启用透明视频合成" if options.synthesize_transparent_video else "")
-        )
 
-        worker = DownloadWorker(self._service, op, appearance_mode, options, self)
-        worker.log_message.connect(self._append_log)
+        op_names = "、".join(s.operator.name for s in selections[:5])
+        if len(selections) > 5:
+            op_names += f" 等共 {len(selections)} 名"
+        bg_tags = []
+        if options.needs_synthesized_video:
+            if options.bg_transparent:
+                bg_tags.append("透明.webm")
+            if options.bg_contour:
+                bg_tags.append("等高线.mp4")
+        mode_note = ""
+        if bg_tags:
+            mode_note = f" | 合成({'+'.join(bg_tags)})"
+            if options.delete_raw_video_after_synthesis:
+                mode_note += "（合成后删除原分屏）"
+            else:
+                mode_note += " + 保留原分屏"
+        self._append_log(f"开始下载：{op_names}{mode_note}")
+
+        worker = DownloadWorker(self._service, selections, options, self)
+        worker.log_message.connect(self._on_download_log)
         worker.progress_updated.connect(self._on_download_progress)
         worker.download_finished.connect(self._on_download_finished)
         worker.download_failed.connect(self._on_download_failed)
@@ -537,30 +751,37 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _set_downloading_state(self, running: bool) -> None:
-        self.operator_combo.setEnabled(not running)
-        if running:
-            self.skin_combo.setEnabled(False)
-        else:
-            op = self.operator_combo.current_operator()
-            self.skin_combo.setEnabled(bool(op and op.skins))
-
+        self.operator_pool.set_controls_enabled(not running)
         self.chk_illust.setEnabled(not running)
-        self.chk_video_3d.setEnabled(not running)
         self.chk_portrait.setEnabled(not running)
         self.chk_avatar.setEnabled(not running)
-        self.chk_transparent.setEnabled(not running and self._ffmpeg_ok and self.chk_video_3d.isChecked())
         self.refresh_btn.setEnabled(not running)
         self.update_btn.setEnabled(not running)
 
         if running:
+            self.chk_video_3d.setEnabled(False)
+            self.chk_video_enter.setEnabled(False)
+            self.chk_video_idle.setEnabled(False)
+            self.chk_video_alpha_split.setEnabled(False)
+            self.chk_video_transparent_only.setEnabled(False)
+            self.bg_group.setEnabled(False)
             self.download_btn.setText("取消下载")
             self.download_btn.setObjectName("CancelBtn")
         else:
+            self.chk_video_3d.setEnabled(True)
+            self._on_pool_selection_changed(self.operator_pool.get_selections())
             self.download_btn.setText("开始下载")
             self.download_btn.setObjectName("PrimaryBtn")
+
         self.download_btn.setEnabled(True)
         self.download_btn.style().unpolish(self.download_btn)
         self.download_btn.style().polish(self.download_btn)
+
+    def _on_download_log(self, message: str) -> None:
+        self._append_log(message)
+        if self._current_download_has_synthesis and message.startswith("正在合成"):
+            self.progress_bar.setValue(98)
+            self.progress_text.setText("正在合成视频，请勿关闭窗口...")
 
     def _on_download_progress(
         self,
@@ -571,8 +792,9 @@ class MainWindow(QMainWindow):
         total_bytes: int,
     ) -> None:
         file_frac = (done_bytes / total_bytes) if total_bytes > 0 else 0.0
-        overall_pct = int(((idx - 1 + file_frac) / max(total, 1)) * 100)
-        self.progress_bar.setValue(min(100, max(0, overall_pct)))
+        max_pct = 98 if self._current_download_has_synthesis else 100
+        overall_pct = int(((idx - 1 + file_frac) / max(total, 1)) * max_pct)
+        self.progress_bar.setValue(min(max_pct, max(0, overall_pct)))
         file_pct = int(file_frac * 100)
         self.progress_text.setText(f"[{idx}/{total}] {filename} ({file_pct}%)")
 
@@ -585,10 +807,19 @@ class MainWindow(QMainWindow):
         skipped = sum(1 for r in results if r.status == "skipped")
         failed = sum(1 for r in results if r.status == "failed")
         trans = sum(1 for r in results if r.transparent_video_path is not None)
+        contour = sum(1 for r in results if r.contour_video_path is not None)
+        cleaned = sum(1 for r in results if r.raw_deleted)
 
         if failed == 0:
             self.progress_bar.setValue(100)
-        summary = f"完成：新下载 {downloaded}，跳过 {skipped}，失败 {failed}" + (f"，透明合成 {trans}" if trans else "")
+        parts = [f"新下载 {downloaded}", f"跳过 {skipped}", f"失败 {failed}"]
+        if trans:
+            parts.append(f"透明视频 {trans}")
+        if contour:
+            parts.append(f"等高线视频 {contour}")
+        if cleaned:
+            parts.append(f"已删原分屏 {cleaned}")
+        summary = "完成：" + "，".join(parts)
         self.progress_text.setText(summary)
         self._append_log(f"任务结束 — {summary}")
 
@@ -748,7 +979,9 @@ class MainWindow(QMainWindow):
             launch_replace_and_restart(current_exe=current_exe, new_exe=new_exe, pid=os.getpid())
         except Exception as exc:
             self._set_downloading_state(False)
-            self.update_btn.setText("检查更新")
+            self._set_update_btn_style(
+                self._available_release.tag_name if self._available_release else None
+            )
             self._append_log(f"[错误] 启动自动更新脚本失败：{exc}")
             QMessageBox.critical(self, "更新失败", f"无法启动自动替换脚本：\n{exc}")
             return
@@ -757,7 +990,9 @@ class MainWindow(QMainWindow):
 
     def _on_update_download_failed(self, err: str) -> None:
         self._set_downloading_state(False)
-        self.update_btn.setText("检查更新")
+        self._set_update_btn_style(
+            self._available_release.tag_name if self._available_release else None
+        )
         self.progress_text.setText("更新失败")
         self._append_log(f"[错误] 更新下载失败：{err}")
         QMessageBox.critical(self, "更新失败", f"下载新版本失败：\n{err}")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -15,12 +15,53 @@ from core.scraper import DEFAULT_HEADERS
 
 
 @dataclass(slots=True)
+class SelectionItem:
+    """Represents one selected operator and which of their appearances (default / skins) to download."""
+
+    operator: OperatorInfo
+    include_default: bool = True
+    skin_keys: list[str] = field(default_factory=list)
+
+    @property
+    def selected_skins(self) -> list[SkinInfo]:
+        key_set = set(self.skin_keys)
+        return [s for s in self.operator.skins if s.key in key_set]
+
+    @property
+    def has_any_appearance(self) -> bool:
+        return self.include_default or bool(self.selected_skins)
+
+
+@dataclass(slots=True)
 class DownloadOptions:
     include_illust: bool = True
-    include_video_3d: bool = True
+    include_video_enter: bool = True
+    include_video_idle: bool = True
+    keep_alpha_split_video: bool = True         # 下载带Alpha通道的左右两端视频
+    synthesize_transparent_video: bool = False  # 下载已合成的视频（根据下方背景选择合成）
+    bg_transparent: bool = True                 # 背景：透明背景 (VP9 .webm)
+    bg_contour: bool = False                    # 背景：等高线灰白背景 (H.264 .mp4)
     include_portrait: bool = False
     include_avatar: bool = False
-    synthesize_transparent_video: bool = False
+
+    # Backward-compatibility helper property
+    @property
+    def include_video_3d(self) -> bool:
+        return self.include_video_enter or self.include_video_idle
+
+    @property
+    def needs_synthesized_video(self) -> bool:
+        return self.synthesize_transparent_video and (self.bg_transparent or self.bg_contour)
+
+    @property
+    def needs_any_video(self) -> bool:
+        return (self.include_video_enter or self.include_video_idle) and (
+            self.keep_alpha_split_video or self.needs_synthesized_video
+        )
+
+    @property
+    def delete_raw_video_after_synthesis(self) -> bool:
+        return self.needs_synthesized_video and not self.keep_alpha_split_video
 
 
 @dataclass(slots=True)
@@ -31,6 +72,8 @@ class TaskResult:
     bytes_size: int = 0
     error: str | None = None
     transparent_video_path: Path | None = None
+    contour_video_path: Path | None = None
+    raw_deleted: bool = False
 
 
 # (task_index, total_tasks, task, bytes_done, bytes_total)
@@ -38,34 +81,58 @@ FileProgressCallback = Callable[[int, int, DownloadTask, int, int], None]
 LogCallback = Callable[[str], None]
 
 
-def build_download_tasks(
-    operator: OperatorInfo,
-    appearance_mode: str,  # "default" | "all" | skin.key (e.g. "perlica-anniversary")
+def summarize_video_availability(selections: list[SelectionItem]) -> tuple[bool, bool]:
+    """Return (has_any_enter, has_any_idle) across all currently selected operators & appearances."""
+    has_enter = False
+    has_idle = False
+    for item in selections:
+        op = item.operator
+        if item.include_default:
+            if op.video_enter_url:
+                has_enter = True
+            if op.video_idle_url:
+                has_idle = True
+        for sk in item.selected_skins:
+            if sk.video_enter_url:
+                has_enter = True
+            if sk.video_idle_url:
+                has_idle = True
+        if has_enter and has_idle:
+            break
+    return has_enter, has_idle
+
+
+def build_tasks_for_selections(
+    selections: list[SelectionItem],
     options: DownloadOptions,
 ) -> list[DownloadTask]:
-    """Build ordered list of DownloadTask objects for the chosen operator & appearance(s)."""
+    """Build ordered list of DownloadTask objects for all selected operators & appearances."""
     tasks: list[DownloadTask] = []
-    op_folder = operator.folder_name
-    op_short = sanitize_filename(operator.name or operator.codename or operator.key)
+    want_enter = options.include_video_enter and options.needs_any_video
+    want_idle = options.include_video_idle and options.needs_any_video
 
-    def add_default() -> None:
-        sub = "默认外观"
-        prefix = f"{op_short}_默认外观"
-        base_rel = f"{op_folder}/{sub}"
+    for item in selections:
+        operator = item.operator
+        op_folder = operator.folder_name
+        op_short = sanitize_filename(operator.name or operator.codename or operator.key)
 
-        if options.include_illust and operator.illust_url:
-            tasks.append(
-                DownloadTask(
-                    operator_key=operator.key,
-                    operator_name=operator.name,
-                    appearance_label=sub,
-                    asset_type=AssetType.ILLUST,
-                    url=operator.illust_url,
-                    relative_path=f"{base_rel}/{prefix}_立绘.png",
+        if item.include_default:
+            sub = "默认外观"
+            prefix = f"{op_short}_默认外观"
+            base_rel = f"{op_folder}/{sub}"
+
+            if options.include_illust and operator.illust_url:
+                tasks.append(
+                    DownloadTask(
+                        operator_key=operator.key,
+                        operator_name=operator.name,
+                        appearance_label=sub,
+                        asset_type=AssetType.ILLUST,
+                        url=operator.illust_url,
+                        relative_path=f"{base_rel}/{prefix}_立绘.png",
+                    )
                 )
-            )
-        if options.include_video_3d:
-            if operator.video_enter_url:
+            if want_enter and operator.video_enter_url:
                 tasks.append(
                     DownloadTask(
                         operator_key=operator.key,
@@ -76,7 +143,7 @@ def build_download_tasks(
                         relative_path=f"{base_rel}/{prefix}_3D_enter.mp4",
                     )
                 )
-            if operator.video_idle_url:
+            if want_idle and operator.video_idle_url:
                 tasks.append(
                     DownloadTask(
                         operator_key=operator.key,
@@ -87,48 +154,47 @@ def build_download_tasks(
                         relative_path=f"{base_rel}/{prefix}_3D_idle.mp4",
                     )
                 )
-        if options.include_portrait and operator.portrait_url:
-            tasks.append(
-                DownloadTask(
-                    operator_key=operator.key,
-                    operator_name=operator.name,
-                    appearance_label=sub,
-                    asset_type=AssetType.PORTRAIT,
-                    url=operator.portrait_url,
-                    relative_path=f"{base_rel}/{prefix}_半身像.png",
+            if options.include_portrait and operator.portrait_url:
+                tasks.append(
+                    DownloadTask(
+                        operator_key=operator.key,
+                        operator_name=operator.name,
+                        appearance_label=sub,
+                        asset_type=AssetType.PORTRAIT,
+                        url=operator.portrait_url,
+                        relative_path=f"{base_rel}/{prefix}_半身像.png",
+                    )
                 )
-            )
-        if options.include_avatar and operator.avatar_url:
-            tasks.append(
-                DownloadTask(
-                    operator_key=operator.key,
-                    operator_name=operator.name,
-                    appearance_label=sub,
-                    asset_type=AssetType.AVATAR,
-                    url=operator.avatar_url,
-                    relative_path=f"{base_rel}/{prefix}_头像.png",
+            if options.include_avatar and operator.avatar_url:
+                tasks.append(
+                    DownloadTask(
+                        operator_key=operator.key,
+                        operator_name=operator.name,
+                        appearance_label=sub,
+                        asset_type=AssetType.AVATAR,
+                        url=operator.avatar_url,
+                        relative_path=f"{base_rel}/{prefix}_头像.png",
+                    )
                 )
-            )
 
-    def add_skin(skin: SkinInfo) -> None:
-        skin_label = sanitize_filename(skin.name or skin.skin_id)
-        sub = f"时装_{skin_label}"
-        prefix = f"{op_short}_{skin_label}"
-        base_rel = f"{op_folder}/{sub}"
+        for skin in item.selected_skins:
+            skin_label = sanitize_filename(skin.name or skin.skin_id)
+            sub = f"时装_{skin_label}"
+            prefix = f"{op_short}_{skin_label}"
+            base_rel = f"{op_folder}/{sub}"
 
-        if options.include_illust and skin.illust_url:
-            tasks.append(
-                DownloadTask(
-                    operator_key=operator.key,
-                    operator_name=operator.name,
-                    appearance_label=skin.name or skin.skin_id,
-                    asset_type=AssetType.ILLUST,
-                    url=skin.illust_url,
-                    relative_path=f"{base_rel}/{prefix}_立绘.png",
+            if options.include_illust and skin.illust_url:
+                tasks.append(
+                    DownloadTask(
+                        operator_key=operator.key,
+                        operator_name=operator.name,
+                        appearance_label=skin.name or skin.skin_id,
+                        asset_type=AssetType.ILLUST,
+                        url=skin.illust_url,
+                        relative_path=f"{base_rel}/{prefix}_立绘.png",
+                    )
                 )
-            )
-        if options.include_video_3d:
-            if skin.video_enter_url:
+            if want_enter and skin.video_enter_url:
                 tasks.append(
                     DownloadTask(
                         operator_key=operator.key,
@@ -139,7 +205,7 @@ def build_download_tasks(
                         relative_path=f"{base_rel}/{prefix}_3D_enter.mp4",
                     )
                 )
-            if skin.video_idle_url:
+            if want_idle and skin.video_idle_url:
                 tasks.append(
                     DownloadTask(
                         operator_key=operator.key,
@@ -151,18 +217,26 @@ def build_download_tasks(
                     )
                 )
 
-    if appearance_mode == "default":
-        add_default()
-    elif appearance_mode == "all":
-        add_default()
-        for sk in operator.skins:
-            add_skin(sk)
-    else:
-        matched = next((s for s in operator.skins if s.key == appearance_mode), None)
-        if matched is not None:
-            add_skin(matched)
-
     return tasks
+
+
+def build_download_tasks(
+    operator: OperatorInfo,
+    appearance_mode: str,  # "default" | "all" | skin.key
+    options: DownloadOptions,
+) -> list[DownloadTask]:
+    """Single-operator convenience wrapper around build_tasks_for_selections."""
+    if appearance_mode == "default":
+        sel = SelectionItem(operator=operator, include_default=True, skin_keys=[])
+    elif appearance_mode == "all":
+        sel = SelectionItem(
+            operator=operator,
+            include_default=True,
+            skin_keys=[s.key for s in operator.skins],
+        )
+    else:
+        sel = SelectionItem(operator=operator, include_default=False, skin_keys=[appearance_mode])
+    return build_tasks_for_selections([sel], options)
 
 
 class AssetDownloader:
@@ -188,7 +262,14 @@ class AssetDownloader:
         on_progress: FileProgressCallback | None = None,
         on_log: LogCallback | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        skip_video_if_synthesized_exists: tuple[bool, bool] | None = None,
     ) -> list[TaskResult]:
+        """Download all tasks.
+
+        skip_video_if_synthesized_exists: optional (need_transparent, need_contour) when
+        raw split-screen video is NOT being kept; if all requested synthesized outputs
+        already exist on disk, skip re-downloading the raw .mp4.
+        """
         results: list[TaskResult] = []
         total = len(tasks)
 
@@ -199,6 +280,39 @@ class AssetDownloader:
 
             target_path = self.output_root / task.relative_path
             target_path.parent.mkdir(parents=True, exist_ok=True)
+
+            if skip_video_if_synthesized_exists and task.asset_type in (
+                AssetType.VIDEO_ENTER,
+                AssetType.VIDEO_IDLE,
+            ):
+                need_trans, need_contour = skip_video_if_synthesized_exists
+                trans_path = target_path.with_name(f"{target_path.stem}_transparent.webm")
+                contour_path = target_path.with_name(f"{target_path.stem}_contour.mp4")
+                trans_ok = (not need_trans) or (trans_path.is_file() and trans_path.stat().st_size > 0)
+                contour_ok = (not need_contour) or (contour_path.is_file() and contour_path.stat().st_size > 0)
+                if trans_ok and contour_ok and (need_trans or need_contour):
+                    existing_names = []
+                    total_sz = 0
+                    if need_trans:
+                        existing_names.append(trans_path.name)
+                        total_sz += trans_path.stat().st_size
+                    if need_contour:
+                        existing_names.append(contour_path.name)
+                        total_sz += contour_path.stat().st_size
+                    self._log(on_log, f"[{idx}/{total}] 合成视频已存在，跳过下载与合成：{' / '.join(existing_names)}")
+                    if on_progress:
+                        on_progress(idx, total, task, total_sz, total_sz)
+                    results.append(
+                        TaskResult(
+                            task=task,
+                            target_path=target_path,
+                            status="skipped",
+                            bytes_size=total_sz,
+                            transparent_video_path=trans_path if need_trans else None,
+                            contour_video_path=contour_path if need_contour else None,
+                        )
+                    )
+                    continue
 
             res = self._download_one(idx, total, task, target_path, on_progress, on_log, cancel_check)
             results.append(res)
@@ -257,13 +371,11 @@ class AssetDownloader:
                     timeout=self.timeout,
                 ) as resp:
                     if resp.status_code == 416:
-                        # Range not satisfiable: restart fresh
                         part_path.unlink(missing_ok=True)
                         continue
                     resp.raise_for_status()
 
                     if resp.status_code == 200:
-                        # Server ignored Range; overwrite from 0
                         existing = 0
                         mode = "wb"
 

@@ -60,6 +60,24 @@ def get_icon_path() -> Path | None:
     return None
 
 
+def get_asset_icon_path(filename: str) -> Path | None:
+    """Return a bundled profession/element icon path under assets/icons/ if present."""
+    for base in (get_bundle_dir(), get_app_dir()):
+        candidate = base / "assets" / "icons" / filename
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def get_contour_bg_path() -> Path | None:
+    """Return the bundled 1920x1080 Endfield topographic contour background PNG."""
+    for base in (get_bundle_dir(), get_app_dir()):
+        candidate = base / "assets" / "endfield_contour_bg_1920x1080_300ppi.png"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def resolve_ffmpeg_exe() -> str | None:
     """Locate an available ffmpeg executable in priority order:
 

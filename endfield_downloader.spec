@@ -20,9 +20,11 @@ binaries = [
     (str(ffmpeg_src), "bin"),
 ]
 
-# Bundle app icon for runtime window/taskbar display
+# Bundle app icon, profession/element icons, and contour background for runtime display & compositing
 datas = [
     ("assets/app_icon.ico", "assets"),
+    ("assets/icons", "assets/icons"),
+    ("assets/endfield_contour_bg_1920x1080_300ppi.png", "assets"),
 ]
 
 # Exclude heavy unused Qt / scientific modules to keep the .exe lean

@@ -6,8 +6,7 @@ import threading
 from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
-from core.downloader import DownloadOptions
-from core.models import OperatorInfo
+from core.downloader import DownloadOptions, SelectionItem
 from core.service import EndfieldService
 from core.updater import GitHubUpdater, ReleaseInfo
 
@@ -44,15 +43,13 @@ class DownloadWorker(QThread):
     def __init__(
         self,
         service: EndfieldService,
-        operator: OperatorInfo,
-        appearance_mode: str,
+        selections: list[SelectionItem],
         options: DownloadOptions,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._service = service
-        self._operator = operator
-        self._appearance_mode = appearance_mode
+        self._selections = selections
         self._options = options
         self._cancel_event = threading.Event()
 
@@ -64,9 +61,8 @@ class DownloadWorker(QThread):
 
     def run(self) -> None:
         try:
-            results = self._service.download_operator(
-                operator=self._operator,
-                appearance_mode=self._appearance_mode,
+            results = self._service.download_selections(
+                selections=self._selections,
                 options=self._options,
                 on_progress=self._handle_progress,
                 on_log=lambda msg: self.log_message.emit(msg),
